@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "modal-tweet"
+version = "0.1.0"
+description = "Zero-management CLI for DiffusionGemma Tweet v5 on serverless Modal GPUs"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12,<3.14"
+keywords = ["modal", "diffusiongemma", "cli", "twitter", "x", "llm", "serverless"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = [
+    "modal>=1.0.0",
+    "pydantic>=2.11.0",
+]
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.29.0",
+    "pytest>=8.3.0",
+    "ruff>=0.11.0",
+]
+
+[project.scripts]
+modal-tweet = "modal_tweet.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/modal_tweet"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812",  # Conflicts with ruff format
+    "CPY001",  # Top-level LICENSE covers the repository
+    "D100",    # Missing docstring in public module
+    "D104",    # Missing docstring in public package
+    "D203",    # Conflicts with D211
+    "D213",    # Conflicts with D212
+    "ISC001",  # Conflicts with ruff format
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+    "D",       # Docstrings optional in tests
+    "S101",    # pytest uses assert
+]
+
+[tool.basedpyright]
+pythonVersion = "3.12"
+typeCheckingMode = "all"
+include = ["src", "tests"]
+reportMissingTypeStubs = false
+reportImplicitStringConcatenation = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-q"]
