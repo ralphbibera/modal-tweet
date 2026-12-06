@@ -4,10 +4,11 @@ import argparse
 import os
 import subprocess
 import sys
+import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol, TextIO, cast, final
 
-import modal
 from pydantic import ValidationError
 
 from modal_tweet.schema import APP_NAME, CLASS_NAME, TweetRequest, TweetResponse
@@ -27,6 +28,69 @@ class AppNotDeployedError(RuntimeError):
 
 class OnboardingError(RuntimeError):
     """Raised when automatic authentication or deployment fails."""
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ModalCredentials:
+    """Explicit Modal API credentials loaded from environment or `~/.modal.toml`."""
+
+    token_id: str
+    token_secret: str
+
+
+def _select_profile(
+    profiles: dict[str, dict[str, object]],
+    requested_profile: str,
+) -> dict[str, object] | None:
+    if requested_profile:
+        return profiles.get(requested_profile)
+    for section in profiles.values():
+        if section.get("active") is True:
+            return section
+    if len(profiles) == 1:
+        return next(iter(profiles.values()))
+    return None
+
+
+def _extract_credentials(section: dict[str, object] | None) -> ModalCredentials | None:
+    if section is None:
+        return None
+    token_id = section.get("token_id")
+    token_secret = section.get("token_secret")
+    if (
+        isinstance(token_id, str)
+        and isinstance(token_secret, str)
+        and token_id.strip()
+        and token_secret.strip()
+    ):
+        return ModalCredentials(token_id=token_id.strip(), token_secret=token_secret.strip())
+    return None
+
+
+def load_modal_credentials(config_path: Path | None = None) -> ModalCredentials | None:
+    """Load Modal credentials deterministically from env vars or `~/.modal.toml`."""
+    env_id = os.environ.get("MODAL_TOKEN_ID", "").strip()
+    env_secret = os.environ.get("MODAL_TOKEN_SECRET", "").strip()
+    if env_id and env_secret:
+        return ModalCredentials(token_id=env_id, token_secret=env_secret)
+
+    toml_path = config_path if config_path is not None else Path.home() / ".modal.toml"
+    if not toml_path.is_file():
+        return None
+
+    try:
+        raw_data = cast("dict[str, object]", tomllib.loads(toml_path.read_text(encoding="utf-8")))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+
+    profiles = {
+        name: cast("dict[str, object]", section)
+        for name, section in raw_data.items()
+        if isinstance(section, dict)
+    }
+    selected = _select_profile(profiles, os.environ.get("MODAL_PROFILE", "").strip())
+    return _extract_credentials(selected)
 
 
 class ModalGateway(Protocol):
@@ -63,21 +127,20 @@ class _RemoteTweetModelCls(Protocol):
 
 @final
 class LiveModalGateway:
-    """Production Modal gateway backed by the local Modal CLI and Python SDK."""
+    """Production Modal gateway backed by explicit per-call credentials."""
 
-    def __init__(self, worker_path: Path | None = None) -> None:
-        """Initialize the gateway with the path to `worker.py`."""
+    def __init__(
+        self,
+        worker_path: Path | None = None,
+        config_path: Path | None = None,
+    ) -> None:
+        """Initialize the gateway with explicit paths to `worker.py` and `.modal.toml`."""
         self._worker_path = worker_path or Path(__file__).with_name("worker.py")
+        self._config_path = config_path
 
     def is_authenticated(self) -> bool:
-        """Check env vars or `~/.modal.toml` for existing Modal credentials."""
-        if os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET"):
-            return True
-        config_path = Path.home() / ".modal.toml"
-        if not config_path.is_file():
-            return False
-        content = config_path.read_text(encoding="utf-8")
-        return "token_id" in content and "token_secret" in content
+        """Return True when valid Modal credentials exist in env or `~/.modal.toml`."""
+        return load_modal_credentials(self._config_path) is not None
 
     def authenticate(self) -> None:
         """Launch `python -m modal setup` for interactive browser OAuth."""
@@ -101,11 +164,19 @@ class LiveModalGateway:
             raise OnboardingError(msg)
 
     def generate(self, request: TweetRequest) -> TweetResponse:
-        """Call the deployed Modal `TweetModel.generate` method."""
+        """Call the deployed Modal `TweetModel.generate` method with explicit credentials."""
+        creds = load_modal_credentials(self._config_path)
+        if creds is None:
+            msg = "Modal credentials are missing."
+            raise AuthenticationRequiredError(msg)
+
+        import modal  # noqa: PLC0415
+
         try:
+            client = modal.Client.from_credentials(creds.token_id, creds.token_secret)
             raw_cls = cast(
                 "_RemoteTweetModelCls",
-                cast("object", modal.Cls.from_name(APP_NAME, CLASS_NAME)),
+                cast("object", modal.Cls.from_name(APP_NAME, CLASS_NAME, client=client)),
             )
             raw_response = raw_cls().generate.remote(request.model_dump())
         except modal.exception.AuthError as exc:
@@ -122,36 +193,57 @@ def _write_line(stream: TextIO, text: str) -> None:
     stream.flush()
 
 
+def _generate_with_deploy_recovery(
+    request: TweetRequest,
+    gateway: ModalGateway,
+    *,
+    stderr: TextIO,
+) -> TweetResponse:
+    try:
+        return gateway.generate(request)
+    except AppNotDeployedError:
+        _write_line(
+            stderr,
+            "First run detected. Deploying serverless A100-80GB worker to Modal "
+            "(auto-sleeps to $0 when idle)...",
+        )
+        gateway.deploy()
+        try:
+            return gateway.generate(request)
+        except AppNotDeployedError as exc:
+            msg = "Modal worker remained unreachable after deployment."
+            raise OnboardingError(msg) from exc
+
+
 def execute_tweet(
     request: TweetRequest,
     gateway: ModalGateway,
     *,
     stderr: TextIO,
 ) -> TweetResponse:
-    """Run generation, transparently authenticating and deploying on first use."""
+    """Run generation with deterministic single-pass OAuth and deploy onboarding."""
+    authenticated_now = False
     if not gateway.is_authenticated():
         _write_line(stderr, "No Modal login found. Opening browser for Modal OAuth...")
         gateway.authenticate()
+        authenticated_now = True
 
-    for _attempt in range(3):
+    try:
+        return _generate_with_deploy_recovery(request, gateway, stderr=stderr)
+    except AuthenticationRequiredError as exc:
+        if authenticated_now:
+            msg = "Modal still rejected credentials after OAuth login."
+            raise OnboardingError(msg) from exc
+        _write_line(
+            stderr,
+            "Modal login expired or missing. Opening browser for Modal OAuth...",
+        )
+        gateway.authenticate()
         try:
-            return gateway.generate(request)
-        except AuthenticationRequiredError:
-            _write_line(
-                stderr,
-                "Modal login expired or missing. Opening browser for Modal OAuth...",
-            )
-            gateway.authenticate()
-        except AppNotDeployedError:
-            _write_line(
-                stderr,
-                "First run detected. Deploying serverless A100-80GB worker to Modal "
-                "(auto-sleeps to $0 when idle)...",
-            )
-            gateway.deploy()
-
-    msg = "Unable to reach Modal worker after authentication and deployment."
-    raise OnboardingError(msg)
+            return _generate_with_deploy_recovery(request, gateway, stderr=stderr)
+        except AuthenticationRequiredError as retry_exc:
+            msg = "Modal still rejected credentials after OAuth login."
+            raise OnboardingError(msg) from retry_exc
 
 
 def _build_parser() -> argparse.ArgumentParser:

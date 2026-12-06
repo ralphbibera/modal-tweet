@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, final, override
 
 from modal_tweet.cli import (
@@ -10,7 +11,9 @@ from modal_tweet.cli import (
     AppNotDeployedError,
     AuthenticationRequiredError,
     LiveModalGateway,
+    ModalCredentials,
     OnboardingError,
+    load_modal_credentials,
     run_cli,
 )
 from modal_tweet.schema import TweetRequest, TweetResponse
@@ -22,25 +25,18 @@ if TYPE_CHECKING:
 
 
 @final
+@dataclass
 class FakeModalGateway:
     """In-memory Modal gateway for testing CLI onboarding and execution flows."""
 
-    def __init__(
-        self,
-        *,
-        authenticated: bool = True,
-        deployed: bool = True,
-        expire_auth_once: bool = False,
-        fail_auth: bool = False,
-        reply: str = "shipped a zero-ops cli that wakes an A100 and sleeps to $0.",
-    ) -> None:
-        self.authenticated = authenticated
-        self.deployed = deployed
-        self.expire_auth_once = expire_auth_once
-        self.fail_auth = fail_auth
-        self.reply = reply
-        self.events: list[str] = []
-        self.requests: list[TweetRequest] = []
+    authenticated: bool = True
+    deployed: bool = True
+    expire_auth_once: bool = False
+    always_reject_auth: bool = False
+    fail_auth: bool = False
+    reply: str = "shipped a zero-ops cli that wakes an A100 and sleeps to $0."
+    events: list[str] = field(default_factory=list)
+    requests: list[TweetRequest] = field(default_factory=list)
 
     def is_authenticated(self) -> bool:
         return self.authenticated
@@ -59,6 +55,9 @@ class FakeModalGateway:
     def generate(self, request: TweetRequest) -> TweetResponse:
         self.events.append("generate")
         self.requests.append(request)
+        if self.always_reject_auth:
+            msg = "still unauthorized"
+            raise AuthenticationRequiredError(msg)
         if self.expire_auth_once:
             self.expire_auth_once = False
             msg = "expired token"
@@ -170,6 +169,24 @@ def test_empty_context_returns_usage_exit_code_2() -> None:
     assert "Usage: modal-tweet" in stderr.getvalue()
 
 
+def test_repeated_auth_error_fails_instead_of_looping_oauth() -> None:
+    gateway = FakeModalGateway(authenticated=False, always_reject_auth=True)
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    code = run_cli(
+        ["some context"],
+        gateway=gateway,
+        stdin=_TtyStringIO(),
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert code == EXIT_ERROR
+    assert gateway.events == ["authenticate", "generate"]
+    assert "still rejected credentials" in stderr.getvalue()
+
+
 def test_onboarding_failure_exits_nonzero_with_clean_stderr() -> None:
     gateway = FakeModalGateway(authenticated=False, fail_auth=True)
     stdout = io.StringIO()
@@ -209,3 +226,30 @@ def test_live_gateway_detects_env_and_modal_toml_credentials(
     monkeypatch.setenv("MODAL_TOKEN_ID", "ak-env")
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-env")
     assert gateway.is_authenticated() is True
+
+
+def test_load_modal_credentials_respects_active_and_requested_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+    monkeypatch.delenv("MODAL_PROFILE", raising=False)
+
+    toml_file = tmp_path / ".modal.toml"
+    _ = toml_file.write_text(
+        '[work]\ntoken_id = "ak-work"\ntoken_secret = "as-work"\n\n'
+        '[personal]\ntoken_id = "ak-personal"\ntoken_secret = "as-personal"\nactive = true\n',
+        encoding="utf-8",
+    )
+
+    assert load_modal_credentials(toml_file) == ModalCredentials(
+        token_id="ak-personal",
+        token_secret="as-personal",
+    )
+
+    monkeypatch.setenv("MODAL_PROFILE", "work")
+    assert load_modal_credentials(toml_file) == ModalCredentials(
+        token_id="ak-work",
+        token_secret="as-work",
+    )

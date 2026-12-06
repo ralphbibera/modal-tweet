@@ -58,6 +58,7 @@ ignore = [
 "tests/**/*.py" = [
     "D",       # Docstrings optional in tests
     "S101",    # pytest uses assert
+    "S106",    # Test fixtures use synthetic token strings
 ]
 
 [tool.basedpyright]
