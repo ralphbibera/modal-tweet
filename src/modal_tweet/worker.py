@@ -21,7 +21,7 @@ hf_cache = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install(
+    .uv_pip_install(
         "pydantic>=2.11.0",
         "torch",
         "transformers>=4.52.0",
@@ -38,6 +38,19 @@ image = (
         },
     )
 )
+
+with image.imports():  # pyright: ignore[reportUnknownMemberType]
+    import torch  # pyright: ignore[reportMissingImports]
+    from peft import (  # pyright: ignore[reportMissingImports]
+        PeftModel,  # pyright: ignore[reportUnknownVariableType]
+    )
+    from transformers import (  # pyright: ignore[reportMissingImports]
+        AutoProcessor,  # pyright: ignore[reportUnknownVariableType]
+        DiffusionGemmaForBlockDiffusion,  # pyright: ignore[reportUnknownVariableType]
+    )
+    from transformers.models.diffusion_gemma.generation_diffusion_gemma import (  # pyright: ignore[reportMissingImports]
+        EntropyBoundSamplerConfig,  # pyright: ignore[reportUnknownVariableType]
+    )
 
 
 class _TokenizerProto(Protocol):
@@ -92,56 +105,61 @@ class _PeftModelProto(Protocol):
     def get_base_model(self) -> _BaseModelProto: ...
 
 
+def _load_models(*, local_files_only: bool) -> tuple[_TokenizerProto, _PeftModelProto]:
+    processor = AutoProcessor.from_pretrained(  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+        BASE_MODEL_ID,
+        local_files_only=local_files_only,
+    )
+    tokenizer = cast("_TokenizerProto", processor.tokenizer)
+    base_model = DiffusionGemmaForBlockDiffusion.from_pretrained(  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+        BASE_MODEL_ID,
+        torch_dtype=torch.bfloat16,  # pyright: ignore[reportUnknownMemberType]
+        device_map={"": 0},
+        low_cpu_mem_usage=True,
+        local_files_only=local_files_only,
+    )
+    # Keep adapter attached via PEFT; merge_and_unload breaks tied encoder/decoder weights.
+    peft_model = PeftModel.from_pretrained(  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+        base_model,
+        ADAPTER_MODEL_ID,
+        is_trainable=False,
+        local_files_only=local_files_only,
+    )
+    model = cast("_PeftModelProto", peft_model)
+    _ = model.eval()
+    return tokenizer, model
+
+
 @app.cls(
     image=image,
     gpu=GPU_TYPE,
     scaledown_window=SCALEDOWN_WINDOW_SECONDS,
     timeout=600,
+    enable_memory_snapshot=True,
+    experimental_options={"enable_gpu_snapshot": True},
     volumes={"/cache": hf_cache},
 )
 class TweetModel:
-    """Serverless A100-80GB worker for DiffusionGemma Tweet v5."""
+    """Serverless A100-80GB worker for DiffusionGemma Tweet v5 with GPU snapshots."""
 
     tokenizer: _TokenizerProto
     model: _PeftModelProto
 
-    @modal.enter()  # pyright: ignore[reportUnknownMemberType]
+    @modal.enter(snap=True)  # pyright: ignore[reportUnknownMemberType]
     def load(self) -> None:
-        """Load the base model and LoRA adapter into GPU memory once per container."""
-        import torch  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-        from peft import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-            PeftModel,  # pyright: ignore[reportUnknownVariableType]
-        )
-        from transformers import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-            AutoProcessor,  # pyright: ignore[reportUnknownVariableType]
-            DiffusionGemmaForBlockDiffusion,  # pyright: ignore[reportUnknownVariableType]
-        )
+        """Load weights into GPU VRAM once and capture them in a Modal GPU snapshot."""
+        torch.backends.cuda.matmul.allow_tf32 = True  # pyright: ignore[reportUnknownMemberType]
+        torch.backends.cudnn.allow_tf32 = True  # pyright: ignore[reportUnknownMemberType]
 
-        processor = AutoProcessor.from_pretrained(BASE_MODEL_ID)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
-        self.tokenizer = cast("_TokenizerProto", processor.tokenizer)
-        base_model = DiffusionGemmaForBlockDiffusion.from_pretrained(  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
-            BASE_MODEL_ID,
-            torch_dtype=torch.bfloat16,  # pyright: ignore[reportUnknownMemberType]
-            device_map={"": 0},
-        )
-        # Keep adapter attached via PEFT; merge_and_unload breaks tied encoder/decoder weights.
-        peft_model = PeftModel.from_pretrained(  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
-            base_model,
-            ADAPTER_MODEL_ID,
-            is_trainable=False,
-        )
-        self.model = cast("_PeftModelProto", peft_model)
-        _ = self.model.eval()
-        hf_cache.commit()
+        try:
+            self.tokenizer, self.model = _load_models(local_files_only=True)
+        except OSError:
+            self.tokenizer, self.model = _load_models(local_files_only=False)
+            hf_cache.commit()
 
     @modal.method()
     def generate(self, payload: dict[str, object]) -> dict[str, object]:
         """Generate a single X post from a validated TweetRequest payload."""
-        import torch  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-        from transformers.models.diffusion_gemma.generation_diffusion_gemma import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-            EntropyBoundSamplerConfig,  # pyright: ignore[reportUnknownVariableType]
-        )
-
         request = TweetRequest.model_validate(payload)
         messages: list[dict[str, str]] = [
             {"role": "system", "content": request.system_prompt},
